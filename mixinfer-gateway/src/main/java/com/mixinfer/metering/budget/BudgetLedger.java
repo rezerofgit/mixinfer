@@ -145,22 +145,24 @@ public class BudgetLedger {
                     if (cost != null) {
                         bucket.applyPersisted(cost);
                     }
+                    tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
                 }
                 case DUPLICATE_IDENTICAL -> {
+                    tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
                 }
-                case IDEMPOTENCY_CONFLICT -> onIdempotencyConflict(ticket, requestId);
-                case PERSISTENCE_FAILED -> onPersistenceFailed(ticket, settlement, bucket, requestId);
+                case IDEMPOTENCY_CONFLICT -> {
+                    tryDecrementActive(bucket);
+                    onIdempotencyConflict(ticket, requestId);
+                }
+                case PERSISTENCE_FAILED ->
+                        onPersistenceFailed(ticket, settlement, bucket, requestId);
             }
         } catch (ArithmeticException overflow) {
-            // Bucket arithmetic overflowed. The row may or may not already be
-            // in the database; either way the key is quarantined and the ticket
-            // moves to QUARANTINED. If PERSISTENCE_FAILED had already enqueued,
-            // the queue entry is harmless: retryOnce will poll it and
-            // retryPending will reject because the ticket is no longer PENDING.
+            tryDecrementActive(bucket);
             onOverflow(ticket, bucket, overflow);
         }
     }
@@ -204,11 +206,13 @@ public class BudgetLedger {
                     if (cost != null) {
                         bucket.movePendingToPersisted(cost);
                     }
+                    tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
                     return false;
                 }
                 case IDEMPOTENCY_CONFLICT -> {
+                    tryDecrementActive(bucket);
                     onIdempotencyConflict(ticket, requestId);
                     return false;
                 }
@@ -219,6 +223,7 @@ public class BudgetLedger {
             }
             return false;
         } catch (ArithmeticException overflow) {
+            tryDecrementActive(bucket);
             onOverflow(ticket, bucket, overflow);
             return false;
         }
@@ -272,6 +277,7 @@ public class BudgetLedger {
             if (cost != null) {
                 bucket.applyUnrecoverable(cost);
             }
+            tryDecrementActive(bucket);
             ticketStates.put(requestId, TicketState.UNRECOVERABLE);
             synchronized (stateLock) {
                 state = BudgetLedgerState.UNAVAILABLE;
@@ -303,6 +309,21 @@ public class BudgetLedger {
         ticketStates.put(ticket.requestId(), TicketState.QUARANTINED);
         log.error("Amount overflow requestId={} vk={} quarantined",
                 ticket.requestId(), ticket.virtualKeyId(), e);
+    }
+
+    /**
+     * Decrements the bucket's active ticket counter when non-zero.
+     *
+     * <p>The counter is diagnostic only. Test code that calls the ledger
+     * directly without going through {@code BudgetEnforcer} will never
+     * have incremented it; underflow in that case would be noisy and
+     * meaningless. Production admission always increments first, so the
+     * "skip when zero" path is not exercised in real traffic.
+     */
+    private void tryDecrementActive(PeriodBucket bucket) {
+        if (bucket.activeTicketCount() > 0) {
+            bucket.decrementActive();
+        }
     }
 
     // ---------- helpers ----------

@@ -10,6 +10,9 @@ mixinfer:
     - id: vk_default
       name: default
       key: sk-mixinfer-dev
+      # Uncomment to enable the monthly budget guard for this key.
+      # budget:
+      #   microcents-per-month: 1000000000   # $10.00
   providers:
     - name: openai-compatible
       base-url: https://api.deepseek.com
@@ -22,10 +25,10 @@ mixinfer:
         - provider: openai-compatible
   admin:
     api-key: ${MIXINFER_ADMIN_KEY:}
-    budget:
-      degraded-mode: permissive
-      pending-queue-capacity: 1000
-      persistence-failure-threshold: 3
+  budget:
+    degraded-mode: permissive
+    pending-queue-capacity: 1000
+    persistence-failure-threshold: 3
   storage:
     sqlite:
       path: ${MIXINFER_SQLITE_PATH:logs/mixinfer.db}

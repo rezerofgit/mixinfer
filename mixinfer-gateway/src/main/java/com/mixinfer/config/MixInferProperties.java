@@ -155,6 +155,7 @@ public class MixInferProperties {
         private String name;
         private String key;
         private RateLimitPolicyConfig rateLimit;
+        private BudgetConfig budget;
     }
 
     /**
@@ -191,6 +192,19 @@ public class MixInferProperties {
     @Data
     public static class AdminConfig {
         private String apiKey;
+    }
+
+    /**
+     * Budget configuration for a virtual key (ADR-005 decision 11).
+     *
+     * <p>{@code microcentsPerMonth} uses {@code Long} rather than
+     * {@code long} to distinguish "not configured" (null) from
+     * "configured as zero". Zero is a valid setting: it rejects every
+     * request for this key.
+     */
+    @Data
+    public static class BudgetConfig {
+        private Long microcentsPerMonth;
     }
 
     /**

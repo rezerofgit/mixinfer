@@ -1,6 +1,8 @@
 package com.mixinfer.auth;
 
 import com.mixinfer.config.MixInferProperties;
+import com.mixinfer.metering.budget.Budget;
+import com.mixinfer.metering.budget.BudgetVersionCalculator;
 import com.mixinfer.ratelimit.RateLimitPolicy;
 import org.springframework.stereotype.Component;
 
@@ -34,6 +36,22 @@ public class VirtualKeyRegistry {
     public VirtualKeyRegistry(MixInferProperties properties) {
         Map<String, VirtualKey> registry = new HashMap<>();
 
+        // V0.1-V0.3 legacy api-keys: upgrade to VirtualKey with derived id
+        for (MixInferProperties.ApiKeyConfig cfg : properties.getApiKeys()) {
+            if (cfg.getKey() == null || cfg.getKey().isBlank()) {
+                throw new IllegalStateException(
+                        "api-keys entry has empty 'key': " + cfg.getName());
+            }
+            VirtualKey vk = VirtualKey.builder()
+                    .id(deriveLegacyId(cfg.getName()))
+                    .name(cfg.getName())
+                    .key(cfg.getKey())
+                    .rateLimit(null)
+                    .build();
+            register(registry, vk);
+        }
+
+        // V0.4+ virtual-keys with rate-limit and budget support
         for (MixInferProperties.VirtualKeyConfig cfg : properties.getVirtualKeys()) {
             if (cfg.getId() == null || cfg.getId().isBlank()) {
                 throw new IllegalStateException(
@@ -43,24 +61,19 @@ public class VirtualKeyRegistry {
                 throw new IllegalStateException(
                         "virtual-keys entry has empty 'key': " + cfg.getId());
             }
+            // ADR-005 decision 6: budget fingerprint uses '|' as separator.
+            // Validate here so a misconfigured id fails at startup, not on
+            // the first budget lookup.
+            if (cfg.getId().contains("|") || cfg.getId().contains("\n")) {
+                throw new IllegalStateException(
+                        "virtual-keys entry id must not contain '|' or newline: " + cfg.getId());
+            }
             VirtualKey vk = VirtualKey.builder()
                     .id(cfg.getId())
                     .name(cfg.getName())
                     .key(cfg.getKey())
                     .rateLimit(toPolicy(cfg.getRateLimit()))
-                    .build();
-            register(registry, vk);
-        }
-
-        for (MixInferProperties.ApiKeyConfig cfg : properties.getApiKeys()) {
-            if (cfg.getKey() == null || cfg.getKey().isBlank()) {
-                continue;
-            }
-            VirtualKey vk = VirtualKey.builder()
-                    .id(deriveLegacyId(cfg.getName()))
-                    .name(cfg.getName())
-                    .key(cfg.getKey())
-                    .rateLimit(null)
+                    .budget(toBudget(cfg.getBudget(), cfg.getId()))
                     .build();
             register(registry, vk);
         }
@@ -120,5 +133,28 @@ public class VirtualKeyRegistry {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 not available", e);
         }
+    }
+
+    /**
+     * Converts a {@link MixInferProperties.BudgetConfig} into a
+     * {@link Budget} (ADR-005 decision 11).
+     *
+     * <p>Returns null when the config is absent or has no
+     * {@code microcents-per-month}: the key is not budget-guarded.
+     * A configured value of 0 is preserved — it is a valid zero-budget
+     * configuration, not a missing one.
+     */
+    private Budget toBudget(MixInferProperties.BudgetConfig cfg, String virtualKeyId) {
+        if (cfg == null || cfg.getMicrocentsPerMonth() == null) {
+            return null;
+        }
+        long microcents = cfg.getMicrocentsPerMonth();
+        if (microcents < 0) {
+            throw new IllegalStateException(
+                    "virtual-keys budget.microcents-per-month must be non-negative for id="
+                            + virtualKeyId + ", got " + microcents);
+        }
+        String version = BudgetVersionCalculator.of(virtualKeyId, microcents);
+        return new Budget(microcents, version);
     }
 }
