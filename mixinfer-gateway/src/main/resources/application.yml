@@ -22,6 +22,10 @@ mixinfer:
         - provider: openai-compatible
   admin:
     api-key: ${MIXINFER_ADMIN_KEY:}
+    budget:
+      degraded-mode: permissive
+      pending-queue-capacity: 1000
+      persistence-failure-threshold: 3
   storage:
     sqlite:
       path: ${MIXINFER_SQLITE_PATH:logs/mixinfer.db}

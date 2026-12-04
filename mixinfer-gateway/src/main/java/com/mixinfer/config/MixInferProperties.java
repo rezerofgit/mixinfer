@@ -33,6 +33,9 @@ public class MixInferProperties {
     /** Admin API configuration. */
     private AdminConfig admin = new AdminConfig();
 
+    /** Budget guard settings (V0.4.1, ADR-005 decision 11). */
+    private BudgetSettings budget = new BudgetSettings();
+
     /**
      * A single client-facing API key.
      */
@@ -188,5 +191,32 @@ public class MixInferProperties {
     @Data
     public static class AdminConfig {
         private String apiKey;
+    }
+
+    /**
+     * Budget guard settings (ADR-005 decision 11).
+     *
+     * <p>{@code degradedMode} controls how the ledger behaves while pending
+     * settlements exist: {@code permissive} keeps admitting budget-checked
+     * requests, {@code strict} fails closed. Per-key budget limits live on
+     * {@link VirtualKeyConfig#budget} and are handled separately.
+     */
+    @Data
+    public static class BudgetSettings {
+
+        /** Behavior while pending settlements exist below the failure threshold. */
+        private DegradedMode degradedMode = DegradedMode.PERMISSIVE;
+
+        /** Maximum number of settlements waiting for retry. */
+        private int pendingQueueCapacity = 1000;
+
+        /** Consecutive PERSISTENCE_FAILED results before the ledger is UNAVAILABLE. */
+        private int persistenceFailureThreshold = 3;
+
+        /** ADR-005 decision 11: fails closed under DEGRADED when STRICT. */
+        public enum DegradedMode {
+            PERMISSIVE,
+            STRICT
+        }
     }
 }
