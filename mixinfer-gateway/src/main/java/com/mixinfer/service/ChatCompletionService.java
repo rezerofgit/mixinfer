@@ -8,13 +8,12 @@ import com.mixinfer.converter.LlmToOpenAIConverter;
 import com.mixinfer.converter.LlmToOpenAIStreamConverter;
 import com.mixinfer.converter.OpenAIToLlmConverter;
 import com.mixinfer.domain.*;
-import com.mixinfer.exception.ClientDisconnectedException;
-import com.mixinfer.exception.ProviderException;
-import com.mixinfer.exception.RateLimitExceededException;
+import com.mixinfer.exception.*;
 import com.mixinfer.metering.AttemptLog;
 import com.mixinfer.metering.CostCalculator;
 import com.mixinfer.metering.CostResult;
 import com.mixinfer.metering.UsageRecorder;
+import com.mixinfer.metering.budget.*;
 import com.mixinfer.openai.OpenAIChatRequest;
 import com.mixinfer.openai.OpenAIChatResponse;
 import com.mixinfer.provider.LlmProvider;
@@ -35,7 +34,15 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import com.mixinfer.exception.AdmissionUnavailableException;
+import com.mixinfer.exception.BudgetExceededException;
+import com.mixinfer.metering.budget.BudgetDecision;
+import com.mixinfer.metering.budget.BudgetEnforcer;
+import com.mixinfer.metering.budget.BudgetSettlementStatus;
+import com.mixinfer.metering.budget.BudgetTicket;
+import com.mixinfer.metering.budget.SettlementResult;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -63,7 +70,9 @@ public class ChatCompletionService {
     private final CostCalculator costCalculator;
     private final RateLimiter rateLimiter;
     private final VirtualKeyRegistry virtualKeyRegistry;
+    private final BudgetEnforcer budgetEnforcer;   // null = budget guard disabled
 
+    @Autowired
     public ChatCompletionService(OpenAIToLlmConverter inboundConverter,
                                  LlmToOpenAIConverter outboundConverter,
                                  LlmToOpenAIStreamConverter streamConverter,
@@ -76,7 +85,8 @@ public class ChatCompletionService {
                                  ObjectMapper objectMapper,
                                  CostCalculator costCalculator,
                                  RateLimiter rateLimiter,
-                                 VirtualKeyRegistry virtualKeyRegistry) {
+                                 VirtualKeyRegistry virtualKeyRegistry,
+                                 BudgetEnforcer budgetEnforcer) {
         this.inboundConverter = inboundConverter;
         this.outboundConverter = outboundConverter;
         this.streamConverter = streamConverter;
@@ -90,6 +100,34 @@ public class ChatCompletionService {
         this.costCalculator = costCalculator;
         this.rateLimiter = rateLimiter;
         this.virtualKeyRegistry = virtualKeyRegistry;
+        this.budgetEnforcer = budgetEnforcer;
+    }
+
+    /**
+     * Test convenience constructor: budget guard disabled.
+     *
+     * <p>Production always uses the {@code @Autowired} constructor. Tests
+     * that exercise routing, failover, or streaming without caring about
+     * budgets use this overload so the existing fixtures do not need
+     * to stub {@link BudgetEnforcer}.
+     */
+    ChatCompletionService(OpenAIToLlmConverter inboundConverter,
+                          LlmToOpenAIConverter outboundConverter,
+                          LlmToOpenAIStreamConverter streamConverter,
+                          RoutePlanner routePlanner,
+                          ProviderRegistry providerRegistry,
+                          StreamingResponseWriter streamingWriter,
+                          UsageRecorder usageRecorder,
+                          EndpointHealthTracker healthTracker,
+                          FailureClassifier failureClassifier,
+                          ObjectMapper objectMapper,
+                          CostCalculator costCalculator,
+                          RateLimiter rateLimiter,
+                          VirtualKeyRegistry virtualKeyRegistry) {
+        this(inboundConverter, outboundConverter, streamConverter,
+                routePlanner, providerRegistry, streamingWriter, usageRecorder,
+                healthTracker, failureClassifier, objectMapper, costCalculator,
+                rateLimiter, virtualKeyRegistry, null);
     }
 
     public OpenAIChatResponse handle(OpenAIChatRequest request) {
@@ -100,6 +138,8 @@ public class ChatCompletionService {
 
         enforceRateLimit(requestId, virtualKeyId, model, startedAt);
 
+        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
+
         LlmRequest llmRequest = inboundConverter.toLlmRequest(request);
 
         List<RouteTarget> ordered;
@@ -108,6 +148,7 @@ public class ChatCompletionService {
         } catch (RuntimeException e) {
             recordFailure(requestId, virtualKeyId, model, startedAt,
                     "routing_failed", null);
+            recordBudgetSettlement(ticket, unknownSettlement());
             throw e;
         }
 
@@ -158,6 +199,8 @@ public class ChatCompletionService {
                         .attempts(attempts.toJson(objectMapper))
                         .build());
 
+                recordBudgetSettlement(ticket, successSettlement(llmResponse, cost));
+
                 return outboundConverter.toOpenAIResponse(llmResponse);
 
             } catch (ProviderException e) {
@@ -170,12 +213,10 @@ public class ChatCompletionService {
                             failureType.name(), e.getMessage());
                     recordFailure(requestId, virtualKeyId, model, startedAt,
                             "non_failoverable_provider_error", attempts);
+                    recordBudgetSettlement(ticket, unknownSettlement());
                     throw e;
                 }
 
-                // Only failoverable failures count against endpoint health.
-                // Auth, invalid request, and model-not-found errors reflect
-                // request configuration, not endpoint availability.
                 healthTracker.recordFailure(endpoint);
                 attempts.recordFailure(endpoint.getProvider(), endpoint.getId(),
                         failureType.name(), e.getMessage());
@@ -207,6 +248,8 @@ public class ChatCompletionService {
                 .attemptCount(attempts.size())
                 .attempts(attempts.toJson(objectMapper))
                 .build());
+
+        recordBudgetSettlement(ticket, unknownSettlement());
 
         throw new ProviderException(
                 "All " + ordered.size() + " endpoints failed for model " + model,
@@ -466,6 +509,110 @@ public class ChatCompletionService {
 
         throw new RateLimitExceededException(
                 "Rate limit exceeded for virtual key", decision.retryAfter());
+    }
+
+    /**
+     * Performs budget admission (ADR-005 decision 10). Rate limit runs
+     * before this method so budget lookups only happen for requests that
+     * already passed the cheaper check.
+     *
+     * <p>Returns the ticket (possibly null when the key has no budget
+     * configured). Throws {@link BudgetExceededException} or
+     * {@link AdmissionUnavailableException} after recording a
+     * best-effort {@link UsageRecord} with the matching reason.
+     */
+    private BudgetTicket enforceBudget(String requestId,
+                                       String virtualKeyId,
+                                       String model,
+                                       Instant startedAt) {
+        if (budgetEnforcer == null) {
+            return null;
+        }
+
+        BudgetDecision decision = budgetEnforcer.check(virtualKeyId, requestId);
+
+        if (decision instanceof BudgetDecision.Allowed allowed) {
+            return allowed.ticket();
+        }
+
+        if (decision instanceof BudgetDecision.Exceeded exceeded) {
+            log.warn("Budget exceeded virtualKeyId={} model={} spent={} budget={} period={}",
+                    virtualKeyId, model, exceeded.spentMicrocents(),
+                    exceeded.budgetMicrocents(), exceeded.period());
+
+            recordBudgetRejection(requestId, virtualKeyId, model, startedAt,
+                    "budget_exceeded");
+
+            throw new BudgetExceededException(
+                    "Monthly budget exceeded for virtual key",
+                    exceeded.retryAfter(),
+                    exceeded.budgetMicrocents(),
+                    exceeded.spentMicrocents());
+        }
+
+        if (decision instanceof BudgetDecision.Unavailable unavailable) {
+            log.warn("Budget admission unavailable virtualKeyId={} reason={}",
+                    virtualKeyId, unavailable.reason());
+
+            recordBudgetRejection(requestId, virtualKeyId, model, startedAt,
+                    "admission_unavailable");
+
+            throw new AdmissionUnavailableException(unavailable.reason());
+        }
+
+        throw new IllegalStateException("Unknown budget decision: " + decision);
+    }
+
+    /**
+     * Best-effort {@link UsageRecord} for a budget rejection
+     * (ADR-005 decision 10). No {@code budget_settlements} row is written
+     * because nothing was charged.
+     */
+    private void recordBudgetRejection(String requestId,
+                                       String virtualKeyId,
+                                       String model,
+                                       Instant startedAt,
+                                       String reason) {
+        usageRecorder.record(UsageRecord.builder()
+                .requestId(requestId)
+                .virtualKeyId(virtualKeyId)
+                .model(model)
+                .startedAt(startedAt)
+                .completedAt(Instant.now())
+                .settlementStatus(UsageSettlementStatus.UNKNOWN)
+                .usageSource(UsageSource.NONE)
+                .reason(reason)
+                .success(false)
+                .attemptCount(0)
+                .build());
+    }
+
+    private void recordBudgetSettlement(BudgetTicket ticket, SettlementResult settlement) {
+        if (budgetEnforcer == null || ticket == null) {
+            return;
+        }
+        budgetEnforcer.recordSettlementSafely(ticket, settlement);
+    }
+
+    /**
+     * Builds a settlement for a successful upstream response. Usage is
+     * {@code FINAL} only when the upstream actually reported it; otherwise
+     * {@code UNKNOWN} (ADR-005 decision 9).
+     */
+    private SettlementResult successSettlement(LlmResponse response, CostResult cost) {
+        return new SettlementResult(
+                cost == null ? null : cost.microcents(),
+                cost == null ? null : cost.pricingVersion(),
+                response.getUsage() != null ? UsageSource.PROVIDER : UsageSource.NONE,
+                response.getUsage() != null
+                        ? BudgetSettlementStatus.FINAL
+                        : BudgetSettlementStatus.UNKNOWN);
+    }
+
+    /** Settlement used when the request terminates without computable cost. */
+    private SettlementResult unknownSettlement() {
+        return new SettlementResult(
+                null, null, UsageSource.NONE, BudgetSettlementStatus.UNKNOWN);
     }
 
     private void tryWriteErrorEvent(HttpServletResponse response, IOException cause) {
