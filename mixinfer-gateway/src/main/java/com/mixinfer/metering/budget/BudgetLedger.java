@@ -57,6 +57,13 @@ public class BudgetLedger {
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final ConcurrentHashMap<String, TicketState> ticketStates = new ConcurrentHashMap<>();
     private final AtomicLong idempotencyConflictCount = new AtomicLong(0);
+    /**
+     * requestId → virtualKeyId index. Kept alongside {@link #ticketStates}
+     * so admin queries can attribute PENDING / UNRECOVERABLE tickets to a
+     * key without widening the ticket-state map. The two maps are updated
+     * together in every transition path.
+     */
+    private final ConcurrentHashMap<String, String> ticketToKey = new ConcurrentHashMap<>();
 
     public BudgetLedger(BudgetRepository repository,
                         BudgetCache cache,
@@ -123,6 +130,7 @@ public class BudgetLedger {
             log.warn("settleNew rejected: ticket state={} requestId={}", previous, requestId);
             return;
         }
+        ticketToKey.put(requestId, ticket.virtualKeyId());
         if (!ticketStates.replace(requestId, TicketState.ACTIVE, TicketState.SETTLING)) {
             log.warn("settleNew lost ACTIVE→SETTLING race requestId={}", requestId);
             return;
@@ -149,11 +157,13 @@ public class BudgetLedger {
                     tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
+                    ticketToKey.remove(requestId);
                 }
                 case DUPLICATE_IDENTICAL -> {
                     tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
+                    ticketToKey.remove(requestId);
                 }
                 case IDEMPOTENCY_CONFLICT -> {
                     tryDecrementActive(bucket);
@@ -210,6 +220,7 @@ public class BudgetLedger {
                     tryDecrementActive(bucket);
                     onPersistenceHealthy();
                     ticketStates.remove(requestId);
+                    ticketToKey.remove(requestId);
                     return false;
                 }
                 case IDEMPOTENCY_CONFLICT -> {
@@ -360,5 +371,34 @@ public class BudgetLedger {
     /** Visible for testing: current ticket state, or null if not tracked. */
     TicketState ticketStateOf(String requestId) {
         return ticketStates.get(requestId);
+    }
+
+    /**
+     * Number of tickets in PENDING state for the given key. Used by
+     * admin responses (ADR-005 decision 12). O(tracked tickets), which
+     * is bounded by in-flight requests plus unresolved retries.
+     */
+    public long countPendingFor(String virtualKeyId) {
+        return countStateFor(virtualKeyId, TicketState.PENDING);
+    }
+
+    /**
+     * Number of tickets in UNRECOVERABLE state for the given key.
+     * UNRECOVERABLE entries stay in the map until process exit
+     * (ADR-005 decision 8), so the count reflects every queue-overflow
+     * since startup.
+     */
+    public long countUnrecoverableFor(String virtualKeyId) {
+        return countStateFor(virtualKeyId, TicketState.UNRECOVERABLE);
+    }
+
+    private long countStateFor(String virtualKeyId, TicketState state) {
+        if (virtualKeyId == null) {
+            return 0;
+        }
+        return ticketStates.entrySet().stream()
+                .filter(e -> e.getValue() == state)
+                .filter(e -> virtualKeyId.equals(ticketToKey.get(e.getKey())))
+                .count();
     }
 }

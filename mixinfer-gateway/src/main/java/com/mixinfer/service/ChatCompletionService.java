@@ -273,6 +273,8 @@ public class ChatCompletionService {
 
         enforceRateLimit(requestId, virtualKeyId, model, startedAt);
 
+        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
+
         LlmRequest llmRequest = inboundConverter.toLlmRequest(request);
 
         List<RouteTarget> ordered;
@@ -281,6 +283,7 @@ public class ChatCompletionService {
         } catch (RuntimeException e) {
             recordFailure(requestId, virtualKeyId, model, startedAt,
                     "routing_failed", null);
+            recordBudgetSettlement(ticket, unknownSettlement());
             throw e;
         }
 
@@ -315,10 +318,10 @@ public class ChatCompletionService {
                             failureType.name(), e.getMessage());
                     recordFailure(requestId, virtualKeyId, model, startedAt,
                             "non_failoverable_provider_error", attempts);
+                    recordBudgetSettlement(ticket, unknownSettlement());
                     throw e;
                 }
 
-                // Only failoverable failures count against endpoint health.
                 healthTracker.recordFailure(endpoint);
                 attempts.recordFailure(endpoint.getProvider(), endpoint.getId(),
                         failureType.name(), e.getMessage());
@@ -347,6 +350,7 @@ public class ChatCompletionService {
                     .attemptCount(attempts.size())
                     .attempts(attempts.toJson(objectMapper))
                     .build());
+            recordBudgetSettlement(ticket, unknownSettlement());
             throw new ProviderException(
                     "All " + ordered.size() + " endpoints failed to open for model " + model,
                     lastError);
@@ -359,6 +363,7 @@ public class ChatCompletionService {
         UsageSettlementStatus settlement = UsageSettlementStatus.PENDING;
         String reason = null;
         boolean success = false;
+        CostResult finalCost = null;
 
         try {
             streamingWriter.prepare(response);
@@ -392,9 +397,6 @@ public class ChatCompletionService {
                     model, lastUsage == null ? "n/a" : lastUsage.getTotalTokens());
 
         } catch (ClientDisconnectedException e) {
-            // Settlement already set inside the loop; do not reclassify
-            // as an upstream failure. Endpoint health is not affected
-            // because the client abandoned the connection.
             throw e;
 
         } catch (IOException e) {
@@ -416,6 +418,7 @@ public class ChatCompletionService {
             stream.close();
             try {
                 CostResult cost = computeCost(selected, upstreamModel, lastUsage);
+                finalCost = cost;
 
                 usageRecorder.record(UsageRecord.builder()
                         .requestId(requestId)
@@ -438,6 +441,16 @@ public class ChatCompletionService {
                         .build());
             } catch (RuntimeException e) {
                 log.warn("Usage settlement failed: {}", e.getMessage());
+            }
+
+            // Budget settlement is independent of usage settlement
+            // (ADR-005 decision 8): a UsageRecorder failure must not skip
+            // budget accounting, and vice versa.
+            try {
+                recordBudgetSettlement(ticket,
+                        streamingSettlement(lastUsage, finalCost, settlement));
+            } catch (RuntimeException e) {
+                log.warn("Budget settlement failed: {}", e.getMessage());
             }
         }
     }
@@ -613,6 +626,28 @@ public class ChatCompletionService {
     private SettlementResult unknownSettlement() {
         return new SettlementResult(
                 null, null, UsageSource.NONE, BudgetSettlementStatus.UNKNOWN);
+    }
+
+    /**
+     * Builds a settlement for a streamed request from the values that the
+     * streaming finally block has already computed. Maps
+     * {@link UsageSettlementStatus} to {@link BudgetSettlementStatus}:
+     * {@code PENDING} cannot occur here and is mapped to UNKNOWN so that
+     * the ledger never sees a non-terminal status.
+     */
+    private SettlementResult streamingSettlement(LlmUsage lastUsage,
+                                                 CostResult cost,
+                                                 UsageSettlementStatus status) {
+        BudgetSettlementStatus budgetStatus = switch (status) {
+            case FINAL -> BudgetSettlementStatus.FINAL;
+            case PARTIAL -> BudgetSettlementStatus.PARTIAL;
+            case UNKNOWN, PENDING -> BudgetSettlementStatus.UNKNOWN;
+        };
+        return new SettlementResult(
+                cost == null ? null : cost.microcents(),
+                cost == null ? null : cost.pricingVersion(),
+                lastUsage != null ? UsageSource.PROVIDER : UsageSource.NONE,
+                budgetStatus);
     }
 
     private void tryWriteErrorEvent(HttpServletResponse response, IOException cause) {

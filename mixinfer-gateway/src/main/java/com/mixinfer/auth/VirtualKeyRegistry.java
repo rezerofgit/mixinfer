@@ -98,6 +98,17 @@ public class VirtualKeyRegistry {
         return Optional.ofNullable(keysById.get(id));
     }
 
+    /**
+     * Returns all virtual keys that have a budget configured. Used by
+     * {@code AdminBudgetController} to enumerate keys for the summary
+     * response without reaching into {@code MixInferProperties}.
+     */
+    public List<VirtualKey> budgetedKeys() {
+        return keysById.values().stream()
+                .filter(vk -> vk.getBudget() != null)
+                .toList();
+    }
+
     private void register(Map<String, VirtualKey> registry, VirtualKey vk) {
         VirtualKey previous = registry.put(vk.getKey(), vk);
         if (previous != null) {
