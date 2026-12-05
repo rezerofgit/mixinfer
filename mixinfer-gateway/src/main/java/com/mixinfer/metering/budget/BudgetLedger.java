@@ -1,9 +1,10 @@
 package com.mixinfer.metering.budget;
 
 import com.mixinfer.config.MixInferProperties;
-import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -80,7 +81,7 @@ public class BudgetLedger {
      * prevent the application from starting — admission will refuse budget
      * keys until a restart re-loads successfully.
      */
-    @PostConstruct
+    @EventListener(ApplicationReadyEvent.class)
     void loadFromDatabase() {
         String period = BudgetPeriod.current();
         for (MixInferProperties.VirtualKeyConfig vk : properties.getVirtualKeys()) {
