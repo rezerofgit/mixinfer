@@ -39,8 +39,7 @@ public class VirtualKeyRegistry {
         // V0.1-V0.3 legacy api-keys: upgrade to VirtualKey with derived id
         for (MixInferProperties.ApiKeyConfig cfg : properties.getApiKeys()) {
             if (cfg.getKey() == null || cfg.getKey().isBlank()) {
-                throw new IllegalStateException(
-                        "api-keys entry has empty 'key': " + cfg.getName());
+                continue;
             }
             VirtualKey vk = VirtualKey.builder()
                     .id(deriveLegacyId(cfg.getName()))
