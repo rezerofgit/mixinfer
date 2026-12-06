@@ -12,7 +12,7 @@ mixinfer:
       key: sk-mixinfer-dev
       # Uncomment to enable the monthly budget guard for this key.
       # budget:
-      #   microcents-per-month: 1000000000   # $10.00
+      #   microcents-per-month: 1_000_000_000   # $10.00
   providers:
     - name: openai-compatible
       base-url: https://api.deepseek.com

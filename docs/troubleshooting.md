@@ -190,7 +190,88 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ---
 
-## 6. 数据持久化类问题
+## 6. 预算类问题（V0.4.1）
+
+### 返回 429 `budget_exceeded`
+
+**这不是错误**，是月度预算生效。
+
+**排查**：
+
+1. 查该 Key 的当前状态：
+   ```bash
+   curl "http://localhost:8080/admin/budget/status?virtualKeyId=vk_team_a" \
+     -H "Authorization: Bearer $MIXINFER_ADMIN_KEY"
+   ```
+2. 响应里的 `effectiveSpent` 与 `budgetMicrocents` 决定是否耗尽。`effectiveSpent >= budgetMicrocents` 时所有新请求被拒。
+3. `Retry-After` 指向下一个 UTC 月初。等待或调整配置后重启。
+
+**注意**：`effectiveSpent` 包含内存中尚未落库的 `pendingAmount`。只查 SQLite 的 `SUM(cost_microcents)` 会漏算 pending。
+
+### 返回 503 `admission_unavailable`
+
+**这是台账层面的故障，不是预算耗尽**。可能原因：
+
+| 原因 | 判断依据 |
+|---|---|
+| 该 Key 被 `QUARANTINED` | `status` 响应的 `keyState = QUARANTINED` |
+| 台账全局 `UNAVAILABLE` | `status` 响应的 `ledgerState = UNAVAILABLE` |
+| `strict` 模式下的 `DEGRADED` | 日志含 "budget ledger degraded" |
+
+**排查顺序**：
+
+1. `docker compose logs mixinfer-gateway | grep -i budget`
+2. 查 `/admin/budget/summary` 看 `ledgerState` 与 `idempotencyConflictCount`
+3. 若 `keyState = QUARANTINED`，查日志中的 `Idempotency conflict` 或 `Amount overflow`——这是根因，不是重启能修复的
+
+### Key 进入 `QUARANTINED` 后怎么办
+
+`QUARANTINED` 意味着账本完整性异常（同一 requestId 出现不同金额，或金额累加溢出）。**重启进程可以让 Key 恢复为 `ACTIVE`，但这不是数据修复**——若根因未消除，冲突会再次触发。
+
+**正确流程**：
+
+1. 从日志中定位触发隔离的 `requestId` 与原因
+2. 查 SQLite 中该 `requestId` 的记录：
+   ```bash
+   docker compose cp mixinfer-gateway:/app/data/mixinfer.db ./mixinfer-local.db
+   ```
+   用 DB Browser 打开，查 `SELECT * FROM budget_settlements WHERE request_id = '<id>'`
+3. 确认是内部 bug（requestId 复用、金额计算错误）还是外部注入（不应该出现）
+4. 修复根因后重启
+
+### `unrecoverablePendingAmount` 是什么
+
+pending 队列满时，当前结算金额无法入队重试，进入 `unrecoverablePendingAmount` 并转 `UNAVAILABLE`。这个金额**只存在于进程内存**，进程重启后丢失。
+
+**处理**：
+
+- 进程存活期内，`effectiveSpent` 仍然准确，`Admin API` 可见
+- 需要补账时，通过日志中的 `Pending queue full; unrecoverable settlement requestId=<id>` 记录，结合 `usage_records` 中的 `costMicrocents` 手工核对
+- 重启后服务恢复，但该金额不会被自动补回——这是 ADR-005 明确接受的边界
+
+### 月末请求计入了上个月的台账
+
+这是**预期行为**，不是 bug。ADR-005 决策 6 规定 `period` 按**准入时刻**的 UTC 月份归属。
+
+11 月 30 日 23:59 UTC 准入、12 月 1 日 00:01 UTC 结算的请求，会计入 `period = 2026-11`，使 11 月的台账在 12 月继续增长。若按结算时刻归属，长请求会被错误归入下月，语义更差。
+
+### `status` 的 `persistedAmount` 与 SQLite `SUM` 不一致
+
+`AdminBudgetController` 的 `persistedAmount` 从 DB 读，`pendingAmount` 从内存缓存读，`effectiveSpent = persistedAmount + pendingAmount + unrecoverablePendingAmount`。
+
+在 `pending → persisted` 的重试成功瞬间，存在微秒级的窗口：DB 已含新记录、缓存中的 `pendingAmount` 尚未扣减，短暂双计。这在软预算语义下可接受，且窗口极窄，不影响实际准入决策。
+
+### 关于 `@PostConstruct` 与 `DatabaseInitializer` 的顺序
+
+`BudgetLedger.loadFromDatabase()` 使用 `@EventListener(ApplicationReadyEvent.class)` 而非 `@PostConstruct`。原因是它依赖 `DatabaseInitializer` 的迁移结果（`budget_settlements` 表必须已建），而 `@PostConstruct` 与 `DatabaseInitializer.@PostConstruct` 之间无 Spring 依赖关系，执行顺序不确定。
+
+**项目约定**：任何依赖迁移表存在的组件，用 `ApplicationReadyEvent` 而非 `@PostConstruct`。这条约定适用于 V0.5+ 新增的所有存储依赖组件。
+
+### 未来改进：`BudgetConfigChangeTest` 的时间耦合
+
+当前测试依赖 `BudgetPeriod.current()`（真实时钟）与固定时钟对齐。理论上在 UTC 跨月瞬间运行时可能失败。彻底消除需要给 `BudgetLedger` 注入 `Clock`，让 `loadFromDatabase` 与测试共用同一个时钟。列入 Future Work，V0.4.1 不处理。
+
+## 7. 数据持久化类问题
 
 ### 重启容器后用量记录消失
 
@@ -238,7 +319,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ---
 
-## 7. 开发环境问题
+## 8. 开发环境问题
 
 ### IDEA 跑测试时报告 `Sharing is only supported for boot loader classes`
 
@@ -273,7 +354,7 @@ net start winnat
 
 ---
 
-## 8. 获取帮助
+## 9. 获取帮助
 
 如果以上内容未覆盖你的问题：
 

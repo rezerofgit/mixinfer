@@ -6,14 +6,15 @@
 
 ## 状态
 
-✅ **V0.4 已发布** — Usage & Governance。
+✅ **V0.4.1 已发布** — Monthly Budget Guard。
 
 - V0.1：语义 IR 与最小网关闭环
 - V0.2：流式数据平面与用量结算基础
 - V0.3：多 Endpoint 路由、Failover、被动健康追踪
 - V0.4：用量持久化、成本核算、请求限流、Admin API
+- V0.4.1：UTC 月度软预算、准入控制、独立预算台账、预算 Admin API
 
-下一阶段：V0.4.1（Quota / Budget）或 V0.5（Control Plane Foundation）。
+下一阶段：V0.5（Control Plane Foundation）。
 
 ## 为什么做 MixInfer
 
@@ -29,13 +30,13 @@ MixInfer 在协议之间保留**协议无关的内部表示（IR）**。入站�
 - [x] **V0.2** Streaming Foundation — 流式数据平面与用量结算基础
 - [x] **V0.3** Gateway Core & Reliability — 多 Endpoint 路由与故障转移
 - [x] **V0.4** Usage & Governance — 用量持久化、成本、限流、Admin API
-- [ ] **V0.4.1** Quota & Budget — 额度累计与准入（前提：可靠性语义明确）
+- [x] **V0.4.1** Monthly Budget Guard — UTC 月度软预算与准入
 - [ ] **V0.5** Control Plane Foundation — 管理入口、配置管理、极简 Console
 - [ ] **V0.6** Enterprise Foundation — Tenant、RBAC、租户隔离
 - [ ] **V0.7** Extensibility — 自定义协议、Formatter、SDK
 - [ ] **V1.0** Stable Release — 完整可部署、可复用
 
-> V0.5 及之后的版本细节会在 V0.4 完成后重新评估，此处仅作方向标记。
+> V0.5 及之后的版本细节会在 V0.5 开始前重新评估，此处仅作方向标记。
 
 ## 架构
 
@@ -112,6 +113,12 @@ mixinfer:
     - id: vk_default
       name: default
       key: sk-mixinfer-dev    # 面向客户端的 Key
+      budget:                 # 可选：启用月度预算
+        microcents-per-month: 1_000_000_000   # $10.00
+  budget:
+    degraded-mode: permissive
+    pending-queue-capacity: 1000
+    persistence-failure-threshold: 3
   providers:
     - name: openai-compatible    # 实例名（route 中引用）
       type: openai-compatible    # 实现类型（默认值，可省略）
@@ -122,6 +129,8 @@ mixinfer:
       targets:
         - provider: openai-compatible
 ```
+
+> 预算是**软阈值**：达到上限后拒绝新请求，但不保证已放行请求完成后的总费用不超预算。详细语义、故障边界与恢复流程见 [docs/governance.md § 8](docs/governance.md#8-月度预算v041) 与 [ADR-005](docs/adr/005-monthly-budget-guard.md)。
 
 **同一份客户端代码可以对接任意 OpenAI 兼容上游**——只改 `base-url` 即可。
 在 OpenAI、DeepSeek、OpenRouter、自建 vLLM 或公司内部网关之间切换，不需要改代码。
@@ -207,6 +216,7 @@ MixInfer 提供三类治理能力，**均基于 Virtual Key 或 admin key 独立
 - [ADR-002](docs/adr/002-streaming-data-plane.md)：流式数据平面与用量结算
 - [ADR-003](docs/adr/003-multi-endpoint-routing.md)：多 Endpoint 路由与可靠性
 - [ADR-004](docs/adr/004-usage-cost-rate-limit-quota.md)：用量、成本、限流、配额与存储取舍
+- [ADR-005](docs/adr/005-monthly-budget-guard.md)：V0.4.1 月度软预算的权威来源、结算协议、状态机与边界
 - [竞品调研](docs/competitive-analysis.md) — 与 LiteLLM / Bifrost / Portkey / APISIX / One-API 的对比与差异化判断
 - [开发指南](docs/development.md)：本地开发、调试、常见任务与发布流程
 

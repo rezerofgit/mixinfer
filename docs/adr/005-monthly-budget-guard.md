@@ -1,7 +1,8 @@
 # ADR-005: Monthly Budget Guard (Soft Budget)
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-11-19
+- **Accepted**: 2026-12-06
 - **Deciders**: MixInfer Author
 - **Related**: [ADR-004](./004-usage-cost-rate-limit-quota.md), [ADR-002](./002-streaming-data-plane.md), [governance.md](../governance.md)
 
