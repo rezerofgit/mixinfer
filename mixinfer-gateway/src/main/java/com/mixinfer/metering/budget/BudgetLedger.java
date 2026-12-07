@@ -480,6 +480,47 @@ public class BudgetLedger {
         return idempotencyConflictCount.get();
     }
 
+    /**
+     * Point-in-time view of a key's amount layers, read under the
+     * bucket lock so the three amounts plus {@code activeTicketCount}
+     * form a consistent set (ADR-005 decision 3; {@link PeriodBucket}
+     * class comment requires amount reads to hold the lock).
+     *
+     * <p>Overflow in {@code effective()} is saturated to
+     * {@link Long#MAX_VALUE} rather than thrown: an Admin reader must
+     * not fail on a bucket whose amount is already quarantined for
+     * overflow.
+     */
+    public record BudgetSnapshot(
+            long persistedAmount,
+            long pendingAmount,
+            long unrecoverablePendingAmount,
+            long effectiveSpent,
+            long activeTicketCount) {
+    }
+
+    /**
+     * Returns a lock-consistent snapshot of the given key and period.
+     * Creates the bucket if absent; a never-touched key returns zeros.
+     */
+    public BudgetSnapshot snapshot(String virtualKeyId, String period) {
+        PeriodBucket bucket = cache.bucketFor(virtualKeyId, period);
+        return bucket.withLock(() -> {
+            long effective;
+            try {
+                effective = bucket.effective();
+            } catch (ArithmeticException overflow) {
+                effective = Long.MAX_VALUE;
+            }
+            return new BudgetSnapshot(
+                    bucket.persistedAmount(),
+                    bucket.pendingAmount(),
+                    bucket.unrecoverablePendingAmount(),
+                    effective,
+                    bucket.activeTicketCount());
+        });
+    }
+
     /** Visible for testing: number of tracked requestIds. */
     int trackedTicketCount() {
         return ticketStates.size();

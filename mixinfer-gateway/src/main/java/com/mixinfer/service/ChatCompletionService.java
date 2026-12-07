@@ -9,6 +9,7 @@ import com.mixinfer.converter.LlmToOpenAIStreamConverter;
 import com.mixinfer.converter.OpenAIToLlmConverter;
 import com.mixinfer.domain.*;
 import com.mixinfer.exception.*;
+import com.mixinfer.exception.MixInferException;
 import com.mixinfer.metering.AttemptLog;
 import com.mixinfer.metering.CostCalculator;
 import com.mixinfer.metering.CostResult;
@@ -138,9 +139,14 @@ public class ChatCompletionService {
 
         enforceRateLimit(requestId, virtualKeyId, model, startedAt);
 
-        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
-
+        // Convert before budget admission (ADR-005 decision 8 boundary fix):
+        // a conversion failure is a client-side error that GlobalExceptionHandler
+        // maps; no ticket exists yet, so no settlement is owed. This preserves
+        // the "every ticket must be settled exactly once" invariant without
+        // needing a synthetic UNKNOWN settlement for malformed requests.
         LlmRequest llmRequest = inboundConverter.toLlmRequest(request);
+
+        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
 
         List<RouteTarget> ordered;
         try {
@@ -273,9 +279,9 @@ public class ChatCompletionService {
 
         enforceRateLimit(requestId, virtualKeyId, model, startedAt);
 
-        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
-
         LlmRequest llmRequest = inboundConverter.toLlmRequest(request);
+
+        BudgetTicket ticket = enforceBudget(requestId, virtualKeyId, model, startedAt);
 
         List<RouteTarget> ordered;
         try {
@@ -332,6 +338,23 @@ public class ChatCompletionService {
                 if (isLastAttempt) {
                     break;
                 }
+
+            } catch (MixInferException e) {
+                // ProviderException is a MixInferException subclass and is
+                // caught above. This branch handles the remaining cases from
+                // ProviderRegistry.getStreaming, chiefly "provider does not
+                // support streaming". A different target would not help: the
+                // route maps the model to a provider that cannot stream at
+                // all, so we do not failover. Settle the ticket once and
+                // surface the error.
+                log.warn("Streaming not supported for provider={}: {}",
+                        endpoint.getProvider(), e.getMessage());
+                attempts.recordFailure(endpoint.getProvider(), endpoint.getId(),
+                        "STREAMING_NOT_SUPPORTED", e.getMessage());
+                recordFailure(requestId, virtualKeyId, model, startedAt,
+                        "streaming_not_supported", attempts);
+                recordBudgetSettlement(ticket, unknownSettlement());
+                throw e;
             }
         }
 

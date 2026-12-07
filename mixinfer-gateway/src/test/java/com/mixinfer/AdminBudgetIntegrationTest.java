@@ -3,7 +3,6 @@ package com.mixinfer;
 import com.mixinfer.domain.UsageSource;
 import com.mixinfer.metering.UsageRepository;
 import com.mixinfer.metering.budget.BudgetRepository;
-import com.mixinfer.metering.budget.BudgetSettlementRecord;
 import com.mixinfer.metering.budget.BudgetSettlementStatus;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.AfterAll;
@@ -18,7 +17,6 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import java.io.IOException;
-import java.time.Instant;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -40,6 +38,9 @@ class AdminBudgetIntegrationTest {
 
     @Autowired
     BudgetRepository budgetRepository;
+
+    @Autowired
+    com.mixinfer.metering.budget.BudgetLedger ledger;
 
     @DynamicPropertySource
     static void overrideProperties(DynamicPropertyRegistry registry) throws IOException {
@@ -220,10 +221,17 @@ class AdminBudgetIntegrationTest {
     private void seedSettlement(String requestId, String vkId, String period,
                                 Long cost, UsageSource source,
                                 BudgetSettlementStatus status) {
-        budgetRepository.save(new BudgetSettlementRecord(
-                requestId, vkId, period, cost,
-                cost == null ? null : "pv1",
-                source, status, "bv1", Instant.now()));
+        // Admin amounts now come from BudgetLedger.snapshot (cache), so seed
+        // through the ledger's normal path: DB write + cache update happen
+        // atomically. Direct repository writes bypass the cache and would
+        // show as zero in /admin/budget/status.
+        com.mixinfer.metering.budget.BudgetTicket ticket =
+                new com.mixinfer.metering.budget.BudgetTicket(
+                        requestId, vkId, period, "bv1");
+        com.mixinfer.metering.budget.SettlementResult result =
+                new com.mixinfer.metering.budget.SettlementResult(
+                        cost, cost == null ? null : "pv1", source, status);
+        ledger.settleNew(ticket, result);
     }
 
     private String currentPeriod() {
