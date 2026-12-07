@@ -294,6 +294,21 @@ public class BudgetLedger {
         }
     }
 
+    /**
+     * Handles a first-attempt PERSISTENCE_FAILED (ADR-005 decision 5).
+     *
+     * <p><b>Ordering is load-bearing.</b> The ticket state is set to
+     * PENDING and the pending amount is applied <em>before</em> the
+     * queue offer. If the offer came first, the retry task could poll
+     * the element while the ticket is still SETTLING, reject it via the
+     * PENDING→SETTLING CAS in {@link #retryPending}, and discard it —
+     * leaving the ticket stuck PENDING with no queue entry to retry.
+     *
+     * <p>When the offer fails (queue full), every prior mutation is
+     * rolled back: the ticket moves to UNRECOVERABLE, the pending
+     * amount moves to unrecoverable, the active counter decrements,
+     * and the ledger records QUEUE_OVERFLOW.
+     */
     private void onPersistenceFailed(BudgetTicket ticket,
                                      SettlementResult settlement,
                                      PeriodBucket bucket,
@@ -305,29 +320,32 @@ public class BudgetLedger {
             } else if (state == BudgetLedgerState.HEALTHY) {
                 state = BudgetLedgerState.DEGRADED;
             }
-            // DEGRADED stays DEGRADED; UNAVAILABLE stays whatever reason
-            // it already had (QUEUE_OVERFLOW is protected by
-            // markUnavailableLocked's sticky check).
         }
 
-        boolean enqueued = queue.offer(ticket, settlement);
         Long cost = settlement.costMicrocents();
-        if (enqueued) {
-            if (cost != null) {
-                bucket.applyPending(cost);
-            }
-            ticketStates.put(requestId, TicketState.PENDING);
-        } else {
-            if (cost != null) {
-                bucket.applyUnrecoverable(cost);
-            }
-            tryDecrementActive(bucket);
-            ticketStates.put(requestId, TicketState.UNRECOVERABLE);
-            synchronized (stateLock) {
-                markUnavailableLocked(UnavailableReason.QUEUE_OVERFLOW);
-            }
-            log.error("Pending queue full; unrecoverable settlement requestId={}", requestId);
+
+        // Step 1: make PENDING visible before the queue element is.
+        ticketStates.put(requestId, TicketState.PENDING);
+        if (cost != null) {
+            bucket.applyPending(cost);
         }
+
+        // Step 2: enqueue. Visible to the retry task only now.
+        boolean enqueued = queue.offer(ticket, settlement);
+        if (enqueued) {
+            return;
+        }
+
+        // Step 3: rollback — the amount never made it to the retry queue.
+        ticketStates.put(requestId, TicketState.UNRECOVERABLE);
+        if (cost != null) {
+            bucket.movePendingToUnrecoverable(cost);
+        }
+        tryDecrementActive(bucket);
+        synchronized (stateLock) {
+            markUnavailableLocked(UnavailableReason.QUEUE_OVERFLOW);
+        }
+        log.error("Pending queue full; unrecoverable settlement requestId={}", requestId);
     }
 
     private void onRetryPersistenceFailed(String requestId) {
@@ -372,6 +390,39 @@ public class BudgetLedger {
         }
         state = BudgetLedgerState.UNAVAILABLE;
         unavailableReason = reason;
+    }
+
+    /**
+     * Moves a PENDING ticket to UNRECOVERABLE when the retry task cannot
+     * re-enqueue it after a failed attempt (queue capacity was consumed
+     * by new settlements during the drain).
+     *
+     * <p>Uses a CAS from PENDING to UNRECOVERABLE so a ticket that has
+     * already progressed (or is mid-flight in another thread) is left
+     * alone. On success, the pending amount moves to unrecoverable and
+     * the ledger records QUEUE_OVERFLOW.
+     */
+    public void markUnrecoverable(BudgetTicket ticket, SettlementResult settlement) {
+        String requestId = ticket.requestId();
+        if (!ticketStates.replace(requestId, TicketState.PENDING, TicketState.UNRECOVERABLE)) {
+            // Not PENDING anymore — already terminal or being settled.
+            // Leave it alone.
+            return;
+        }
+
+        PeriodBucket bucket = cache.bucketFor(ticket.virtualKeyId(), ticket.period());
+        Long cost = settlement.costMicrocents();
+        bucket.withLock(() -> {
+            if (cost != null) {
+                bucket.movePendingToUnrecoverable(cost);
+            }
+            tryDecrementActive(bucket);
+        });
+        synchronized (stateLock) {
+            markUnavailableLocked(UnavailableReason.QUEUE_OVERFLOW);
+        }
+        log.error("Retry re-enqueue failed; unrecoverable settlement requestId={}",
+                requestId);
     }
 
     // ---------- helpers ----------

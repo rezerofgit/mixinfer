@@ -50,7 +50,15 @@ public class PendingSettlementRetryTask {
             }
         }
         for (PendingSettlementQueue.PendingSettlement p : stillPending) {
-            queue.offer(p.ticket(), p.settlement());
+            if (!queue.offer(p.ticket(), p.settlement())) {
+                // Queue was refilled by new settlements during the drain.
+                // The ticket is still PENDING and the pending amount is
+                // still in the bucket, but no queue element exists to
+                // drive a retry. Transition to UNRECOVERABLE so the
+                // ledger reports QUEUE_OVERFLOW rather than silently
+                // stranding the amount.
+                ledger.markUnrecoverable(p.ticket(), p.settlement());
+            }
         }
     }
 }

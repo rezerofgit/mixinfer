@@ -80,6 +80,17 @@ public final class PeriodBucket {
         pendingAmount = Math.subtractExact(pendingAmount, cost);
     }
 
+    /**
+     * Moves {@code cost} from pending to unrecoverable. Used when a
+     * settlement cannot be queued for retry (queue full, or retry
+     * re-enqueue failed). {@link #effective()} is unchanged. Must be
+     * called under lock.
+     */
+    public void movePendingToUnrecoverable(long cost) {
+        pendingAmount = Math.subtractExact(pendingAmount, cost);
+        unrecoverablePendingAmount = Math.addExact(unrecoverablePendingAmount, cost);
+    }
+
     /** Adds to {@code unrecoverablePendingAmount}. Must be called under lock. */
     public void applyUnrecoverable(long cost) {
         unrecoverablePendingAmount = Math.addExact(unrecoverablePendingAmount, cost);

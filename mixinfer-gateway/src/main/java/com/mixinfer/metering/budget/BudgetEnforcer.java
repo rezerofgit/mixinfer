@@ -87,8 +87,21 @@ public class BudgetEnforcer {
     /**
      * Checks whether a request from {@code virtualKeyId} may proceed.
      *
-     * @param virtualKeyId governance subject
-     * @param requestId    request identifier propagated from the web layer
+     * <p><b>Single critical section.</b> Reading {@code effective},
+     * comparing against the budget, creating the {@link BudgetTicket},
+     * and incrementing the active counter all happen under one bucket
+     * lock acquisition (ADR-005 decision 3). Splitting them would allow
+     * a concurrent settlement to complete between the read and the
+     * increment, so the current request would be admitted based on a
+     * stale effective amount even though the newer amount is already
+     * visible to subsequent requests.
+     *
+     * <p>The lock does not cover the upstream LLM call — soft-budget
+     * concurrent overspend semantics (ADR-005 decision 7) are unchanged.
+     *
+     * <p>Overflow in {@code effective()} is caught here and turned into
+     * an Unavailable decision with per-key quarantine (ADR-005
+     * decision 4), not propagated to the client.
      */
     public BudgetDecision check(String virtualKeyId, String requestId) {
         VirtualKey vk = virtualKeyRegistry.findById(virtualKeyId).orElse(null);
@@ -114,19 +127,28 @@ public class BudgetEnforcer {
         String period = BudgetPeriod.of(clock.instant());
         PeriodBucket bucket = cache.bucketFor(virtualKeyId, period);
 
-        long effective = bucket.withLock(bucket::effective);
-        long budgetAmount = vk.getBudget().microcentsPerMonth();
+        return bucket.withLock(() -> {
+            long effective;
+            try {
+                effective = bucket.effective();
+            } catch (ArithmeticException overflow) {
+                keyStateRegistry.quarantine(virtualKeyId);
+                log.error("Amount overflow during admission vk={} period={}",
+                        virtualKeyId, period);
+                return new BudgetDecision.Unavailable("amount overflow");
+            }
 
-        if (effective >= budgetAmount) {
-            Duration retryAfter = computeRetryAfter(period);
-            return new BudgetDecision.Exceeded(
-                    budgetAmount, effective, period, retryAfter);
-        }
+            long budgetAmount = vk.getBudget().microcentsPerMonth();
+            if (effective >= budgetAmount) {
+                return new BudgetDecision.Exceeded(
+                        budgetAmount, effective, period, computeRetryAfter(period));
+            }
 
-        BudgetTicket ticket = new BudgetTicket(
-                requestId, virtualKeyId, period, vk.getBudget().version());
-        bucket.withLock(bucket::incrementActive);
-        return new BudgetDecision.Allowed(ticket);
+            BudgetTicket ticket = new BudgetTicket(
+                    requestId, virtualKeyId, period, vk.getBudget().version());
+            bucket.incrementActive();
+            return new BudgetDecision.Allowed(ticket);
+        });
     }
 
     /**
