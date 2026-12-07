@@ -5,14 +5,9 @@ import com.mixinfer.domain.UsageSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -42,6 +37,7 @@ class BudgetConcurrencyTest {
 
         queue = new PendingSettlementQueue(properties);
         ledger = new BudgetLedger(repository, cache, keyStateRegistry, queue, properties);
+        ledger.loadFromDatabase();
     }
 
     // ---------- concurrent admission (ADR-005 AC 10) ----------

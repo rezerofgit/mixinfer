@@ -26,25 +26,39 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@code PERSISTENCE_FAILED}, only valid for tickets in {@code PENDING}</li>
  * </ul>
  *
- * <p>The repository sees a single {@code save(...)} call in both cases; how
- * each {@link SettlementWriteResult} maps to a cache transition is decided
- * here, under the {@link PeriodBucket} lock, so DB write and cache update are
- * one atomic step from the admission reader's point of view
- * (ADR-005 decision 3).
+ * <p><b>Startup fail-closed (ADR-005 decision 4 recovery rule 2).</b>
+ * The ledger starts in {@code UNAVAILABLE + STARTUP_NOT_LOADED} and only
+ * becomes {@code HEALTHY} after {@link #loadFromDatabase()} completes
+ * successfully. A request that arrives before the load finishes is
+ * rejected by {@link BudgetEnforcer} rather than admitted against an
+ * empty cache.
  *
- * <p>The class does not consult the {@link BudgetKeyStateRegistry} during
- * settlement: admission is the enforcer's job. Quarantine triggered by a
- * settlement (idempotency conflict or overflow) sets the key state so that
- * subsequent admissions fail closed; already-admitted requests continue.
+ * <p><b>Recovery rules (ADR-005 decision 4).</b> The unavailable reason
+ * is tracked so recovery can be conditional:
+ * <ul>
+ *   <li>{@code PERSISTENCE_FAILURES} — auto-recovers when pending is
+ *       drained, failure counter resets, and DB writes succeed again</li>
+ *   <li>{@code QUEUE_OVERFLOW} — sticky; never auto-recovers, because
+ *       {@code unrecoverablePendingAmount} is not in the retry queue</li>
+ *   <li>{@code STARTUP_NOT_LOADED} — cleared only by a successful
+ *       {@link #loadFromDatabase()}</li>
+ * </ul>
+ * Per-key quarantine (idempotency conflict, amount overflow) does not
+ * affect the global state.
  */
 @Component
 public class BudgetLedger {
 
     private static final Logger log = LoggerFactory.getLogger(BudgetLedger.class);
 
-    // ---- 修正：依赖接口 BudgetRepository，而非具体类 SqliteBudgetRepository ----
-    private final BudgetRepository repository;
+    /** Reason the ledger is UNAVAILABLE; null when HEALTHY or DEGRADED. */
+    private enum UnavailableReason {
+        STARTUP_NOT_LOADED,
+        PERSISTENCE_FAILURES,
+        QUEUE_OVERFLOW
+    }
 
+    private final BudgetRepository repository;
     private final BudgetCache cache;
     private final BudgetKeyStateRegistry keyStateRegistry;
     private final PendingSettlementQueue queue;
@@ -52,18 +66,13 @@ public class BudgetLedger {
     private final MixInferProperties properties;
 
     private final Object stateLock = new Object();
-    private BudgetLedgerState state = BudgetLedgerState.HEALTHY;
+    private volatile BudgetLedgerState state = BudgetLedgerState.UNAVAILABLE;
+    private volatile UnavailableReason unavailableReason = UnavailableReason.STARTUP_NOT_LOADED;
 
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final ConcurrentHashMap<String, TicketState> ticketStates = new ConcurrentHashMap<>();
-    private final AtomicLong idempotencyConflictCount = new AtomicLong(0);
-    /**
-     * requestId → virtualKeyId index. Kept alongside {@link #ticketStates}
-     * so admin queries can attribute PENDING / UNRECOVERABLE tickets to a
-     * key without widening the ticket-state map. The two maps are updated
-     * together in every transition path.
-     */
     private final ConcurrentHashMap<String, String> ticketToKey = new ConcurrentHashMap<>();
+    private final AtomicLong idempotencyConflictCount = new AtomicLong(0);
 
     public BudgetLedger(BudgetRepository repository,
                         BudgetCache cache,
@@ -81,12 +90,19 @@ public class BudgetLedger {
     // ---------- startup load ----------
 
     /**
-     * Rebuilds {@code persistedAmount} for every configured virtual key from
-     * the current month's rows (ADR-005 decision 4 recovery rule 2).
+     * Rebuilds {@code persistedAmount} for every configured virtual key
+     * from the current month's rows (ADR-005 decision 4 recovery rule 2).
      *
-     * <p>Load failure transitions the ledger to UNAVAILABLE. It does not
-     * prevent the application from starting — admission will refuse budget
-     * keys until a restart re-loads successfully.
+     * <p>Runs on {@link ApplicationReadyEvent} rather than
+     * {@code @PostConstruct} because it depends on the
+     * {@code budget_settlements} table created by
+     * {@code DatabaseInitializer}, and there is no Spring dependency
+     * ordering between the two {@code @PostConstruct} methods.
+     *
+     * <p>Success transitions the ledger {@code UNAVAILABLE +
+     * STARTUP_NOT_LOADED -> HEALTHY}. Failure leaves the ledger
+     * UNAVAILABLE so that admission is refused until a restart re-loads
+     * successfully.
      */
     @EventListener(ApplicationReadyEvent.class)
     void loadFromDatabase() {
@@ -106,8 +122,16 @@ public class BudgetLedger {
                         vk.getId(), period, e.getMessage());
                 synchronized (stateLock) {
                     state = BudgetLedgerState.UNAVAILABLE;
+                    unavailableReason = UnavailableReason.STARTUP_NOT_LOADED;
                 }
                 return;
+            }
+        }
+        synchronized (stateLock) {
+            if (state == BudgetLedgerState.UNAVAILABLE
+                    && unavailableReason == UnavailableReason.STARTUP_NOT_LOADED) {
+                state = BudgetLedgerState.HEALTHY;
+                unavailableReason = null;
             }
         }
         log.info("Budget ledger loaded for period={}", period);
@@ -118,8 +142,8 @@ public class BudgetLedger {
     /**
      * Normal settlement entry (ADR-005 decision 2).
      *
-     * <p>Rejects the call unless the ticket is {@code ACTIVE}. On return the
-     * ticket has moved to {@code PERSISTED}, {@code PENDING},
+     * <p>Rejects the call unless the ticket is {@code ACTIVE}. On return
+     * the ticket has moved to {@code PERSISTED}, {@code PENDING},
      * {@code UNRECOVERABLE}, or {@code QUARANTINED}.
      */
     public void settleNew(BudgetTicket ticket, SettlementResult settlement) {
@@ -243,28 +267,31 @@ public class BudgetLedger {
 
     // ---------- state transitions ----------
 
+    /**
+     * Called on every successful persistence. Resets the failure counter
+     * and, when no pending tickets remain, restores HEALTHY from either
+     * DEGRADED or UNAVAILABLE + PERSISTENCE_FAILURES.
+     *
+     * <p>Does not clear QUEUE_OVERFLOW (sticky per ADR-005 decision 5:
+     * the unrecoverable amount is not in the retry queue, so a cleared
+     * queue does not mean every settlement is persisted).
+     */
     private void onPersistenceHealthy() {
         consecutiveFailures.set(0);
         synchronized (stateLock) {
-            if (state == BudgetLedgerState.DEGRADED && !hasPendingTickets()) {
+            if (hasPendingTickets()) {
+                return;
+            }
+            if (state == BudgetLedgerState.DEGRADED) {
                 state = BudgetLedgerState.HEALTHY;
+                return;
+            }
+            if (state == BudgetLedgerState.UNAVAILABLE
+                    && unavailableReason == UnavailableReason.PERSISTENCE_FAILURES) {
+                state = BudgetLedgerState.HEALTHY;
+                unavailableReason = null;
             }
         }
-    }
-
-    /**
-     * Returns true if any ticket is still in PENDING. Using ticketStates
-     * instead of the queue size keeps recovery independent of the retry
-     * caller: both {@code retryOnce} (which polls before retrying) and
-     * direct {@code retryPending} invocations observe the same condition.
-     */
-    private boolean hasPendingTickets() {
-        for (TicketState s : ticketStates.values()) {
-            if (s == TicketState.PENDING) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void onPersistenceFailed(BudgetTicket ticket,
@@ -273,9 +300,14 @@ public class BudgetLedger {
                                      String requestId) {
         int failures = consecutiveFailures.incrementAndGet();
         synchronized (stateLock) {
-            state = failures >= settings.getPersistenceFailureThreshold()
-                    ? BudgetLedgerState.UNAVAILABLE
-                    : BudgetLedgerState.DEGRADED;
+            if (failures >= settings.getPersistenceFailureThreshold()) {
+                markUnavailableLocked(UnavailableReason.PERSISTENCE_FAILURES);
+            } else if (state == BudgetLedgerState.HEALTHY) {
+                state = BudgetLedgerState.DEGRADED;
+            }
+            // DEGRADED stays DEGRADED; UNAVAILABLE stays whatever reason
+            // it already had (QUEUE_OVERFLOW is protected by
+            // markUnavailableLocked's sticky check).
         }
 
         boolean enqueued = queue.offer(ticket, settlement);
@@ -292,7 +324,7 @@ public class BudgetLedger {
             tryDecrementActive(bucket);
             ticketStates.put(requestId, TicketState.UNRECOVERABLE);
             synchronized (stateLock) {
-                state = BudgetLedgerState.UNAVAILABLE;
+                markUnavailableLocked(UnavailableReason.QUEUE_OVERFLOW);
             }
             log.error("Pending queue full; unrecoverable settlement requestId={}", requestId);
         }
@@ -301,9 +333,11 @@ public class BudgetLedger {
     private void onRetryPersistenceFailed(String requestId) {
         int failures = consecutiveFailures.incrementAndGet();
         synchronized (stateLock) {
-            state = failures >= settings.getPersistenceFailureThreshold()
-                    ? BudgetLedgerState.UNAVAILABLE
-                    : BudgetLedgerState.DEGRADED;
+            if (failures >= settings.getPersistenceFailureThreshold()) {
+                markUnavailableLocked(UnavailableReason.PERSISTENCE_FAILURES);
+            } else if (state == BudgetLedgerState.HEALTHY) {
+                state = BudgetLedgerState.DEGRADED;
+            }
         }
         ticketStates.replace(requestId, TicketState.SETTLING, TicketState.PENDING);
     }
@@ -324,18 +358,20 @@ public class BudgetLedger {
     }
 
     /**
-     * Decrements the bucket's active ticket counter when non-zero.
-     *
-     * <p>The counter is diagnostic only. Test code that calls the ledger
-     * directly without going through {@code BudgetEnforcer} will never
-     * have incremented it; underflow in that case would be noisy and
-     * meaningless. Production admission always increments first, so the
-     * "skip when zero" path is not exercised in real traffic.
+     * Transitions to UNAVAILABLE with the given reason, respecting the
+     * stickiness of QUEUE_OVERFLOW. Caller must hold {@link #stateLock}.
      */
-    private void tryDecrementActive(PeriodBucket bucket) {
-        if (bucket.activeTicketCount() > 0) {
-            bucket.decrementActive();
+    private void markUnavailableLocked(UnavailableReason reason) {
+        // QUEUE_OVERFLOW is sticky: lower-severity reasons cannot overwrite
+        // it. The reverse is allowed — a later queue overflow over a
+        // PERSISTENCE_FAILURES state correctly records the more severe
+        // cause.
+        if (unavailableReason == UnavailableReason.QUEUE_OVERFLOW
+                && reason != UnavailableReason.QUEUE_OVERFLOW) {
+            return;
         }
+        state = BudgetLedgerState.UNAVAILABLE;
+        unavailableReason = reason;
     }
 
     // ---------- helpers ----------
@@ -353,10 +389,40 @@ public class BudgetLedger {
                 Instant.now());
     }
 
+    /**
+     * Decrements the bucket's active ticket counter when non-zero.
+     *
+     * <p>The counter is diagnostic only. Test code that calls the ledger
+     * directly without going through {@code BudgetEnforcer} will never
+     * have incremented it; underflow in that case would be noisy and
+     * meaningless. Production admission always increments first, so the
+     * "skip when zero" path is not exercised in real traffic.
+     */
+    private void tryDecrementActive(PeriodBucket bucket) {
+        if (bucket.activeTicketCount() > 0) {
+            bucket.decrementActive();
+        }
+    }
+
+    private boolean hasPendingTickets() {
+        for (TicketState s : ticketStates.values()) {
+            if (s == TicketState.PENDING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ---------- read accessors for enforcer / admin ----------
 
     public BudgetLedgerState getState() {
         return state;
+    }
+
+    /** Returns the current unavailable reason, or null when HEALTHY or DEGRADED. */
+    public String getUnavailableReason() {
+        UnavailableReason r = unavailableReason;
+        return r == null ? null : r.name();
     }
 
     public long getIdempotencyConflictCount() {
@@ -375,8 +441,7 @@ public class BudgetLedger {
 
     /**
      * Number of tickets in PENDING state for the given key. Used by
-     * admin responses (ADR-005 decision 12). O(tracked tickets), which
-     * is bounded by in-flight requests plus unresolved retries.
+     * admin responses (ADR-005 decision 12).
      */
     public long countPendingFor(String virtualKeyId) {
         return countStateFor(virtualKeyId, TicketState.PENDING);

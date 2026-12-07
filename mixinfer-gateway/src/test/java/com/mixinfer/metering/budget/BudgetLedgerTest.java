@@ -31,6 +31,7 @@ class BudgetLedgerTest {
 
         queue = new PendingSettlementQueue(properties);
         ledger = new BudgetLedger(repository, cache, keyStateRegistry, queue, properties);
+        ledger.loadFromDatabase();   // P1-1: initial UNAVAILABLE clears on successful load
     }
 
     // ---------- settleNew ----------
@@ -221,6 +222,7 @@ class BudgetLedgerTest {
         p.getBudget().setPersistenceFailureThreshold(3);
         PendingSettlementQueue q = new PendingSettlementQueue(p);
         BudgetLedger l = new BudgetLedger(repository, cache, keyStateRegistry, q, p);
+        l.loadFromDatabase();   // P1-1
 
         when(repository.save(any())).thenReturn(SettlementWriteResult.PERSISTENCE_FAILED);
 

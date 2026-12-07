@@ -130,7 +130,9 @@ class BudgetCrossMonthTest {
     }
 
     private BudgetLedger ledger() {
-        return new BudgetLedger(repository, cache, keyStateRegistry, queue, properties);
+        BudgetLedger l = new BudgetLedger(repository, cache, keyStateRegistry, queue, properties);
+        l.loadFromDatabase();
+        return l;
     }
 
     private SettlementResult result(Long cost) {
