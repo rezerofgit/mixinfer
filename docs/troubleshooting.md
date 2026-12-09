@@ -271,6 +271,36 @@ pending 队列满时，当前结算金额无法入队重试，进入 `unrecovera
 
 当前测试依赖 `BudgetPeriod.current()`（真实时钟）与固定时钟对齐。理论上在 UTC 跨月瞬间运行时可能失败。彻底消除需要给 `BudgetLedger` 注入 `Clock`，让 `loadFromDatabase` 与测试共用同一个时钟。列入 Future Work，V0.4.1 不处理。
 
+### 预算 Admin 的错误响应格式与其他 Admin 端点不一致
+
+V0.4.1 的 `/admin/**` 端点有三种错误响应格式：
+
+| 来源 | 格式 |
+|---|---|
+| `AdminKeyFilter`（认证失败） | `{"error":{"message":...,"type":"admin_error","code":...}}` |
+| `AdminUsageController` | Spring Boot 默认错误体 |
+| `AdminBudgetController` | `{"code":...,"message":...}` |
+
+原因是三个组件分别实现了自己的错误路径。统一格式列入 V0.5 的 Backlog（见 ADR-005 Errata E3、`governance.md` § 10.1）。客户端按端点分别处理，或只依赖 HTTP 状态码。
+
+### 查询历史月份的预算返回 400 `unsupported_period`
+
+**这是预期行为**。V0.4.1 只支持当前 UTC 月份。原因：
+
+- 启动时 `loadFromDatabase()` 只加载当前月份的历史用量到缓存
+- 历史月份的预算配置没有完整持久化（配置在 `application.yml`，随时可变）
+- 缓存对历史月份为空
+
+返回伪造的零快照会让使用者误以为历史月份未消费，比拒绝更危险。若需要历史月份的成本分析，用 `/admin/usage/aggregate?window=month`（V0.4 已提供，基于 `usage_records`）而不是预算端点。
+
+### pending 重试是固定 10 秒，不是指数退避
+
+ADR-005 决策 5 描述为「退避重试」，但 V0.4.1 的实现是 `@Scheduled(fixedDelayString = "PT10S")`。原因：指数退避涉及进程内状态，与队列有界性和 `UNAVAILABLE` 恢复条件耦合，V0.4.1 不引入未经验证的状态机。固定 10 秒在单实例场景下足以在 DB 短暂抖动后恢复。
+
+对运维的影响：数据库故障期间，队列内的 pending 每 10 秒重试一次；若故障持续较长（例如超过 1 分钟），`persistence-failure-threshold`（默认 3）会触发 `UNAVAILABLE`，预算 Key 开始返回 503。DB 恢复后，下一次重试成功会把状态自动恢复为 `HEALTHY`（若属于 `PERSISTENCE_FAILURES`；`QUEUE_OVERFLOW` 是 sticky，不会自动恢复）。指数退避列入 Future Work，见 ADR-005 Errata E2。
+
+---
+
 ## 7. 数据持久化类问题
 
 ### 重启容器后用量记录消失

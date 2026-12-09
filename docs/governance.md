@@ -218,9 +218,11 @@ mixinfer:
 |---|---|---|
 | 启动加载失败 | 全局 `UNAVAILABLE` | 否（需重启并完整加载） |
 | 连续持久化失败 | 全局 `UNAVAILABLE` | 是（pending 落库后） |
-| pending 队列溢出 | 全局 `UNAVAILABLE` | 否（溢出金额不在重试队列） |
+| pending 队列溢出 | 全局 `UNAVAILABLE` | **否**（溢出金额不在重试队列；`QUEUE_OVERFLOW` 是不可被普通失败覆盖的 sticky 状态） |
 | 幂等冲突 | 该 Key `QUARANTINED` | 否（人工排查后重启进程） |
 | 单 Key 金额溢出 | 该 Key `QUARANTINED` | 否（人工排查） |
+
+**启动 fail-closed**：`BudgetLedger` 初始状态为 `UNAVAILABLE + STARTUP_NOT_LOADED`，只有 `loadFromDatabase()` 成功后才转 `HEALTHY`。加载完成前所有配置了预算的请求返回 503，不允许"空缓存放行"。
 
 **`QUARANTINED` 与"重启恢复"的准确语义**：重启进程后 Key 恢复为 `ACTIVE`，但这不是数据修复——若根因未消除，冲突会再次触发隔离。重启只是恢复服务可用性，不是修复数据。
 
@@ -245,9 +247,22 @@ mixinfer:
 
 金额展示分层：`persistedAmount`（DB 已落库）、`pendingAmount`（内存中未落库）、`unrecoverablePendingAmount`（队列满未入队）、`effectiveSpent`（三层之和）。`remaining = max(0, budget - effectiveSpent)`，已超支不返回负数。
 
+**历史月份查询限制**：V0.4.1 **只支持当前 UTC 月份**。`period` 缺省时使用当前月，显式传入当前月也接受；传入其他月份返回 400 `unsupported_period`，**不返回伪造的零快照**。原因：启动只加载当前月份，历史月份缓存为空，历史预算配置也没有完整持久化，返回零快照会产生严重误导。非法格式（如 `2026-1`）返回 400 `invalid_period`，与 `unsupported_period` 区分。
+
+### 8.7 运维约束：重启前必须人工对账
+
+`unrecoverablePendingAmount` 只在进程存活期内有效，重启后丢失；数据库里没有这笔金额。因此**主动重启**（不是意外崩溃）前必须：
+
+1. 调用 `GET /admin/budget/summary`，记录所有 `unrecoverablePendingAmount > 0` 的 Key、Period、`unrecoverablePendingCount` 与 `unrecoverablePendingAmount`。
+2. 从日志中捞出所有 `Pending queue full; unrecoverable settlement requestId=...` 与 `Retry re-enqueue failed; unrecoverable settlement requestId=...` 记录，与 `usage_records` 中的 `costMicrocents` 交叉核对。
+3. 完成人工补账（例如手工调整该 Key 的下一期预算，或记录到运维日志以便月末核对）。
+4. 再执行重启。
+
+**重启只恢复服务，不恢复账本。** 意外崩溃仍可能造成低估，这是 V0.4.1 明确接受的软预算风险。
+
 ## 9. V0.4 不做的内容
 
-- **Quota / Budget**——V0.4.1 已实现月度软预算，见第 8 章
+- **Quota / Budget**——V0.4.1 已实现月度软预算，见第 8 章；严格 Quota（预留 + 释放）见第 10 章
 - **多租户 / RBAC**——V0.5+
 - **分布式限流**（Redis）——V0.4 是单实例
 - **PostgreSQL / MQ**——继续 SQLite
@@ -264,5 +279,16 @@ mixinfer:
 - 动态预算调整 API（修改需重启）
 - `BudgetCacheCleanupTask`（缓存按 Key × 月份，量级有限）
 - 严格的"月结后上月数据不再变动"
+- 历史月份预算查询（见 8.6）
 - 本地 Journal（列入 Future Work）
 - 402 Payment Required
+
+### 10.1 移交 V0.5 的技术债
+
+以下问题在 V0.4.1 RC 阶段被识别，但不属于 V0.4.1 范围，也不值得单开 V0.4.2 版本，归入 V0.5 的 Backlog：
+
+- Admin API 三种错误响应格式统一（见 ADR-005 Errata E3）
+- pending 重试的指数退避（见 ADR-005 Errata E2）
+- `BudgetConfigChangeTest` 与 `BudgetPeriod.current()` 的时钟耦合（见 `troubleshooting.md`）
+
+V0.4.2 仅在 V0.4.1 发布后出现 P0 bug 需要 hotfix 时启用。

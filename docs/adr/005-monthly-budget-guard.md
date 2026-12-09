@@ -670,7 +670,7 @@ mixinfer:
 ### Alternative 3：进程崩溃安全的本地 Journal
 
 - **优点**：pending 不丢失，崩溃后可恢复
-- **拒绝理由**：V0.4.1 不引入 Journal。它属于"提高崩溃恢复能力"的独立工作，是否做、何时做应根据 V0.4.1 真实使用情况决定。列入 Future Work 候选，不锁定 V0.4.2
+- **拒绝理由**：V0.4.1 不引入 Journal。它属于"提高崩溃恢复能力"的独立工作，是否做、何时做应根据 V0.4.1 真实使用情况决定。列入 Future Work 候选。
 
 ### Alternative 4：`INSERT OR REPLACE` 作为幂等策略
 
@@ -758,6 +758,45 @@ mixinfer:
 | 26 | V0.4 回归 | 全部既有测试通过 |
 
 ---
+
+## Errata
+
+本 ADR 的决策正文保持冻结。以下为实现过程中记录的、不改变决策语义的补充与推迟项。
+
+### E1. Migration 版本号
+
+决策 1 与 Context 中描述为「Migration V5」。实际实现拆为两条 append-only migration：
+
+- **V5**：`CREATE TABLE budget_settlements`（含两条 CHECK 约束）
+- **V6**：`CREATE INDEX idx_budget_key_period`
+
+拆成两条是为了遵守 `DatabaseInitializer` 的 append-only 约定——每个列表元素对应一个版本，不引入多语句执行。不修改决策语义，仅精确化版本号。
+
+### E2. pending 重试策略
+
+决策 5 描述为「退避重试」。V0.4.1 的实现是 `@Scheduled(fixedDelayString = "PT10S")` 固定 10 秒间隔，不做指数退避。
+
+推迟理由：指数退避涉及进程内状态（每轮退避间隔递增），与 `PendingSettlementQueue` 的有界语义和 `UNAVAILABLE` 恢复条件耦合；在 V0.4.1 范围内引入会增加一处未经验证的状态机。固定 10 秒在单实例场景下足以在 DB 短暂抖动后恢复，指数退避列入 Future Work。
+
+### E3. Admin API 错误响应格式
+
+V0.4.1 的 `/admin/**` 端点存在三种错误响应格式：
+
+| 来源 | 格式 |
+|---|---|
+| `AdminKeyFilter`（认证失败 / admin 未配置） | `{"error":{"message":...,"type":"admin_error","code":...}}` |
+| `AdminUsageController`（`ResponseStatusException`） | Spring Boot 默认错误体 |
+| `AdminBudgetController`（`PeriodValidationException` + `@ExceptionHandler`） | `{"code":...,"message":...}` |
+
+统一格式需要改动三个组件的错误路径，属于独立重构，超出 V0.4.1 的发布收尾范围。列入 V0.5 的 Backlog 。V0.4.1 的客户端应按端点分别处理，或只依赖 HTTP 状态码。
+
+### E4. 状态读取的可见性
+
+决策 4 未显式要求 `state` 字段的可见性。V0.4.1 的实现将 `state` 与 `unavailableReason` 均标记为 `volatile`，确保 `getState()` 无锁读取时观察到最新写入。写路径仍由 `stateLock` 串行化。
+
+### E5. 启动加载的钩子
+
+决策 4 恢复规则 2 只要求「启动时从 DB 重建 `persistedAmount`」，未指定 Spring 生命周期钩子。V0.4.1 使用 `@EventListener(ApplicationReadyEvent.class)` 而非 `@PostConstruct`，因为 `BudgetLedger` 依赖 `DatabaseInitializer` 的迁移结果（`budget_settlements` 表），而两者之间无 Spring 依赖关系，`@PostConstruct` 执行顺序不确定。此项成为项目约定，见 `troubleshooting.md`。
 
 ## References
 

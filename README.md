@@ -6,7 +6,7 @@
 
 ## 状态
 
-✅ **V0.4.1 已发布** — Monthly Budget Guard。
+🚧 **V0.4.1 准备发布** — Monthly Budget Guard（Release Candidate）。
 
 - V0.1：语义 IR 与最小网关闭环
 - V0.2：流式数据平面与用量结算基础
@@ -91,7 +91,7 @@ curl -N -X POST http://localhost:8080/v1/chat/completions \
 > 请求体通过文件传入（`-d "@body.json"`）——PowerShell 对单引号的处理和 bash 不同。
 
 > **Docker 部署**：SQLite 数据保存在命名卷 `mixinfer-data` 中，
-> 不映射到宿主机目录。查看数据用 `docker compose exec mixinfer-gateway sqlite3 /app/data/mixinfer.db`。
+> 不映射到宿主机目录。查看数据用 `docker compose cp` 复制到宿主机，再用本地 SQLite 工具打开。
 > 删除数据用 `docker compose down -v`（会删除卷）。
 
 ### 方式二：从源码启动
@@ -100,8 +100,10 @@ curl -N -X POST http://localhost:8080/v1/chat/completions \
 
 ```bash
 cd mixinfer-gateway
-./mvnw spring-boot:run
+bash ./mvnw spring-boot:run
 ```
+
+> 仓库中 `mvnw` 已提交为可执行（mode 100755）；若某些环境仍报 `Permission denied`，用 `bash ./mvnw` 调用即可。Windows 用 `.\mvnw.cmd`。
 
 ### 配置
 
@@ -216,7 +218,7 @@ MixInfer 提供三类治理能力，**均基于 Virtual Key 或 admin key 独立
 - [ADR-002](docs/adr/002-streaming-data-plane.md)：流式数据平面与用量结算
 - [ADR-003](docs/adr/003-multi-endpoint-routing.md)：多 Endpoint 路由与可靠性
 - [ADR-004](docs/adr/004-usage-cost-rate-limit-quota.md)：用量、成本、限流、配额与存储取舍
-- [ADR-005](docs/adr/005-monthly-budget-guard.md)：V0.4.1 月度软预算的权威来源、结算协议、状态机与边界
+- [ADR-005](docs/adr/005-monthly-budget-guard.md)：V0.4.1 月度软预算的权威来源、结算协议、状态机与边界（含 Errata）
 - [竞品调研](docs/competitive-analysis.md) — 与 LiteLLM / Bifrost / Portkey / APISIX / One-API 的对比与差异化判断
 - [开发指南](docs/development.md)：本地开发、调试、常见任务与发布流程
 
