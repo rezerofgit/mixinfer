@@ -210,6 +210,17 @@ public class BudgetLedger {
      * <p>Rejects the call unless the ticket is {@code PENDING}. Returns
      * {@code true} if the ticket remains {@code PENDING} (the retry task
      * should re-enqueue) and {@code false} if it reached a terminal state.
+     *
+     * <p><b>Unexpected-exception recovery.</b> {@code doRetryPending} only
+     * catches {@link ArithmeticException} internally. Any other
+     * RuntimeException (NPE from a malformed settlement, a repository bug
+     * escaping the PERSISTENCE_FAILED conversion) would leave the ticket in
+     * SETTLING after propagating. {@code PendingSettlementRetryTask}
+     * catches the exception and re-enqueues the element, but the next
+     * {@code retryPending} would then reject the PENDING→SETTLING CAS
+     * because the ticket is still SETTLING, stranding the settlement.
+     * The catch below restores SETTLING→PENDING before rethrowing so the
+     * re-enqueue can make progress on the next tick.
      */
     public boolean retryPending(BudgetTicket ticket, SettlementResult settlement) {
         String requestId = ticket.requestId();
@@ -220,11 +231,23 @@ public class BudgetLedger {
             return false;
         }
 
-        PeriodBucket bucket = cache.bucketFor(ticket.virtualKeyId(), ticket.period());
-        boolean[] stillPending = {false};
-        bucket.withLock(() -> stillPending[0] =
-                doRetryPending(ticket, settlement, bucket));
-        return stillPending[0];
+        try {
+            PeriodBucket bucket = cache.bucketFor(ticket.virtualKeyId(), ticket.period());
+            boolean[] stillPending = {false};
+            bucket.withLock(() -> {
+                stillPending[0] = doRetryPending(ticket, settlement, bucket);
+            });
+            return stillPending[0];
+        } catch (RuntimeException e) {
+            if (ticketStates.replace(requestId, TicketState.SETTLING, TicketState.PENDING)) {
+                log.error("retryPending threw unexpectedly; restored to PENDING requestId={}",
+                        requestId, e);
+            } else {
+                log.error("retryPending threw unexpectedly; ticket not in SETTLING requestId={}",
+                        requestId, e);
+            }
+            throw e;
+        }
     }
 
     private boolean doRetryPending(BudgetTicket ticket,
@@ -297,24 +320,34 @@ public class BudgetLedger {
     /**
      * Handles a first-attempt PERSISTENCE_FAILED (ADR-005 decision 5).
      *
-     * <p><b>Ordering is load-bearing.</b> The ticket state is set to
-     * PENDING and the pending amount is applied <em>before</em> the
-     * queue offer. If the offer came first, the retry task could poll
-     * the element while the ticket is still SETTLING, reject it via the
-     * PENDING→SETTLING CAS in {@link #retryPending}, and discard it —
-     * leaving the ticket stuck PENDING with no queue entry to retry.
+     * <p><b>Ordering is load-bearing.</b> {@code ticketStates.put(PENDING)}
+     * and the pending amount update run <em>inside</em> the state lock,
+     * before the global state is adjusted. Otherwise a concurrent
+     * {@link #onPersistenceHealthy()} on another key could observe an empty
+     * PENDING set (this ticket still in SETTLING), recover the ledger to
+     * HEALTHY, and then this ticket would enter PENDING with the ledger
+     * already marked healthy — defeating {@code degraded-mode: strict}.
      *
-     * <p>When the offer fails (queue full), every prior mutation is
-     * rolled back: the ticket moves to UNRECOVERABLE, the pending
-     * amount moves to unrecoverable, the active counter decrements,
-     * and the ledger records QUEUE_OVERFLOW.
+     * <p>Enqueue stays outside the state lock (queue operations do not
+     * need it). On offer failure every prior mutation is rolled back under
+     * the state lock again: ticket to UNRECOVERABLE, amount to
+     * unrecoverable, QUEUE_OVERFLOW recorded.
      */
     private void onPersistenceFailed(BudgetTicket ticket,
                                      SettlementResult settlement,
                                      PeriodBucket bucket,
                                      String requestId) {
         int failures = consecutiveFailures.incrementAndGet();
+        Long cost = settlement.costMicrocents();
+
         synchronized (stateLock) {
+            // Step 1: make PENDING visible before evaluating global state.
+            ticketStates.put(requestId, TicketState.PENDING);
+            if (cost != null) {
+                bucket.applyPending(cost);
+            }
+
+            // Step 2: adjust the global state now that PENDING is visible.
             if (failures >= settings.getPersistenceFailureThreshold()) {
                 markUnavailableLocked(UnavailableReason.PERSISTENCE_FAILURES);
             } else if (state == BudgetLedgerState.HEALTHY) {
@@ -322,29 +355,21 @@ public class BudgetLedger {
             }
         }
 
-        Long cost = settlement.costMicrocents();
-
-        // Step 1: make PENDING visible before the queue element is.
-        ticketStates.put(requestId, TicketState.PENDING);
-        if (cost != null) {
-            bucket.applyPending(cost);
-        }
-
-        // Step 2: enqueue. Visible to the retry task only now.
+        // Step 3: enqueue. Visible to the retry task only now.
         boolean enqueued = queue.offer(ticket, settlement);
         if (enqueued) {
             return;
         }
 
-        // Step 3: rollback — the amount never made it to the retry queue.
-        ticketStates.put(requestId, TicketState.UNRECOVERABLE);
-        if (cost != null) {
-            bucket.movePendingToUnrecoverable(cost);
-        }
-        tryDecrementActive(bucket);
+        // Step 4: rollback under the state lock.
         synchronized (stateLock) {
+            ticketStates.put(requestId, TicketState.UNRECOVERABLE);
+            if (cost != null) {
+                bucket.movePendingToUnrecoverable(cost);
+            }
             markUnavailableLocked(UnavailableReason.QUEUE_OVERFLOW);
         }
+        tryDecrementActive(bucket);
         log.error("Pending queue full; unrecoverable settlement requestId={}", requestId);
     }
 
