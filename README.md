@@ -6,7 +6,7 @@
 
 ## 状态
 
-🚧 **V0.4.1 准备发布** — Monthly Budget Guard（Release Candidate）。
+✅ **V0.4.1 已发布** — Monthly Budget Guard。
 
 - V0.1：语义 IR 与最小网关闭环
 - V0.2：流式数据平面与用量结算基础
@@ -190,9 +190,9 @@ curl "http://localhost:8080/admin/usage/records?limit=10" \
 
 > **PowerShell 用户**：将 `$MIXINFER_ADMIN_KEY` 替换为实际值（`$env:MIXINFER_ADMIN_KEY="..."` 设置的环境变量），并把单引号 JSON 改为文件传入（`-d "@body.json"`）。
 
-## 治理能力（V0.4）
+## 治理能力（V0.4 / V0.4.1）
 
-MixInfer 提供三类治理能力，**均基于 Virtual Key 或 admin key 独立认证**：
+MixInfer 提供四类治理能力，**均基于 Virtual Key 或 admin key 独立认证**：
 
 ### 用量持久化与查询
 
@@ -210,7 +210,14 @@ MixInfer 提供三类治理能力，**均基于 Virtual Key 或 admin key 独立
 基于滑动窗口的 per-VirtualKey 限流。**被拒请求不计入窗口**，
 `Retry-After` 从最早的有效准入时间戳计算。
 
-详见 [docs/governance.md](docs/governance.md)。
+### 月度预算（V0.4.1）
+
+按 Virtual Key 配置 UTC 月度支出阈值。达到阈值后拒绝该 Key 的新请求。
+**这是软阈值**——不保证已放行请求完成后的总费用不超预算；并发超支、崩溃丢 pending、
+无法约束未知成本都是明确接受的边界。
+
+详见 [docs/governance.md](docs/governance.md) 与
+[ADR-005](docs/adr/005-monthly-budget-guard.md)。
 
 ## 设计决策
 
