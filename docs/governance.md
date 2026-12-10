@@ -290,5 +290,6 @@ mixinfer:
 - Admin API 三种错误响应格式统一（见 ADR-005 Errata E3）
 - pending 重试的指数退避（见 ADR-005 Errata E2）
 - `BudgetConfigChangeTest` 与 `BudgetPeriod.current()` 的时钟耦合（见 `troubleshooting.md`）
+- `doSettleNew` 中 `repository.save` 抛非 `ArithmeticException` 的 `RuntimeException` 时，ticket 会卡在 `SETTLING`。需要决定"是否已写入"的判定策略后修复。
 
 V0.4.2 仅在 V0.4.1 发布后出现 P0 bug 需要 hotfix 时启用。

@@ -5,22 +5,26 @@ package com.mixinfer.metering.budget;
  *
  * <p>Used by the ledger's per-requestId dedup map to guarantee exactly-once
  * settlement. The dedup entry is retained until the ticket reaches a state
- * whose retention rule permits release:
+ * whose retention rule permits release.
  *
- * <ul>
- *   <li>{@code PENDING} — entry retained; only background retry may transition it</li>
- *   <li>{@code PERSISTED} — entry released; DB primary key handles re-entry</li>
- *   <li>{@code UNRECOVERABLE} — entry retained for the process lifetime</li>
- *   <li>{@code QUARANTINED} — entry retained for the process lifetime</li>
- * </ul>
+ * <p>{@link #SETTLING} and {@link #RETRYING} are distinct on purpose. Only
+ * a retry in progress keeps the ticket in the "pending" bucket that blocks
+ * recovery from {@code DEGRADED / UNAVAILABLE}; a first-attempt settlement
+ * in progress does not, because until it fails there is no pending amount
+ * to account for. Conflating them would either strand DEGRADED while any
+ * request is in flight (if SETTLING counted) or miss the retry race
+ * (if RETRYING did not).
  */
 public enum TicketState {
 
-    /** Admission succeeded; settlement has not started. */
+    /** Admission succeeded; first-attempt settlement has not started. */
     ACTIVE,
 
-    /** Settlement is executing under the bucket lock. */
+    /** First-attempt settlement is executing under the bucket lock. */
     SETTLING,
+
+    /** Background retry is executing; a failure returns to PENDING. */
+    RETRYING,
 
     /** Terminal: row is in the database. */
     PERSISTED,

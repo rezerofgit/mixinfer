@@ -179,15 +179,15 @@ public class BudgetLedger {
                         bucket.applyPersisted(cost);
                     }
                     tryDecrementActive(bucket);
-                    onPersistenceHealthy();
                     ticketStates.remove(requestId);
                     ticketToKey.remove(requestId);
+                    onPersistenceHealthy();
                 }
                 case DUPLICATE_IDENTICAL -> {
                     tryDecrementActive(bucket);
-                    onPersistenceHealthy();
                     ticketStates.remove(requestId);
                     ticketToKey.remove(requestId);
+                    onPersistenceHealthy();
                 }
                 case IDEMPOTENCY_CONFLICT -> {
                     tryDecrementActive(bucket);
@@ -211,21 +211,18 @@ public class BudgetLedger {
      * {@code true} if the ticket remains {@code PENDING} (the retry task
      * should re-enqueue) and {@code false} if it reached a terminal state.
      *
-     * <p><b>Unexpected-exception recovery.</b> {@code doRetryPending} only
-     * catches {@link ArithmeticException} internally. Any other
-     * RuntimeException (NPE from a malformed settlement, a repository bug
-     * escaping the PERSISTENCE_FAILED conversion) would leave the ticket in
-     * SETTLING after propagating. {@code PendingSettlementRetryTask}
-     * catches the exception and re-enqueues the element, but the next
-     * {@code retryPending} would then reject the PENDING→SETTLING CAS
-     * because the ticket is still SETTLING, stranding the settlement.
-     * The catch below restores SETTLING→PENDING before rethrowing so the
-     * re-enqueue can make progress on the next tick.
+     * <p>Uses {@link TicketState#RETRYING} rather than
+     * {@link TicketState#SETTLING}. A retry in flight must remain visible
+     * to {@link #hasPendingTickets()} so that a concurrent success on
+     * another key cannot recover the ledger to HEALTHY while this
+     * retry — and therefore its pending amount — is still outstanding.
+     * A first-attempt settlement uses SETTLING because it has no
+     * pending amount yet.
      */
     public boolean retryPending(BudgetTicket ticket, SettlementResult settlement) {
         String requestId = ticket.requestId();
 
-        if (!ticketStates.replace(requestId, TicketState.PENDING, TicketState.SETTLING)) {
+        if (!ticketStates.replace(requestId, TicketState.PENDING, TicketState.RETRYING)) {
             log.error("retryPending rejected: ticket state={} requestId={}",
                     ticketStates.get(requestId), requestId);
             return false;
@@ -239,11 +236,11 @@ public class BudgetLedger {
             });
             return stillPending[0];
         } catch (RuntimeException e) {
-            if (ticketStates.replace(requestId, TicketState.SETTLING, TicketState.PENDING)) {
+            if (ticketStates.replace(requestId, TicketState.RETRYING, TicketState.PENDING)) {
                 log.error("retryPending threw unexpectedly; restored to PENDING requestId={}",
                         requestId, e);
             } else {
-                log.error("retryPending threw unexpectedly; ticket not in SETTLING requestId={}",
+                log.error("retryPending threw unexpectedly; ticket not in RETRYING requestId={}",
                         requestId, e);
             }
             throw e;
@@ -265,9 +262,12 @@ public class BudgetLedger {
                         bucket.movePendingToPersisted(cost);
                     }
                     tryDecrementActive(bucket);
-                    onPersistenceHealthy();
+                    // Remove before onPersistenceHealthy: RETRYING counts as
+                    // pending, so leaving it in the map would block self-
+                    // recovery even though this ticket just completed.
                     ticketStates.remove(requestId);
                     ticketToKey.remove(requestId);
+                    onPersistenceHealthy();
                     return false;
                 }
                 case IDEMPOTENCY_CONFLICT -> {
@@ -376,13 +376,15 @@ public class BudgetLedger {
     private void onRetryPersistenceFailed(String requestId) {
         int failures = consecutiveFailures.incrementAndGet();
         synchronized (stateLock) {
+            // RETRYING -> PENDING first, so hasPendingTickets observes
+            // this ticket if another onPersistenceHealthy slips in.
+            ticketStates.replace(requestId, TicketState.RETRYING, TicketState.PENDING);
             if (failures >= settings.getPersistenceFailureThreshold()) {
                 markUnavailableLocked(UnavailableReason.PERSISTENCE_FAILURES);
             } else if (state == BudgetLedgerState.HEALTHY) {
                 state = BudgetLedgerState.DEGRADED;
             }
         }
-        ticketStates.replace(requestId, TicketState.SETTLING, TicketState.PENDING);
     }
 
     private void onIdempotencyConflict(BudgetTicket ticket, String requestId) {
@@ -482,7 +484,7 @@ public class BudgetLedger {
 
     private boolean hasPendingTickets() {
         for (TicketState s : ticketStates.values()) {
-            if (s == TicketState.PENDING) {
+            if (s == TicketState.PENDING || s == TicketState.RETRYING) {
                 return true;
             }
         }
